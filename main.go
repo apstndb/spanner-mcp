@@ -3,22 +3,17 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
-	"github.com/apstndb/lox"
+	"github.com/apstndb/spannerplan/plantree/reference"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/golang/protobuf/proto"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/olekukonko/tablewriter"
-	"github.com/samber/lo"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/types/descriptorpb"
-	"github.com/apstndb/spannerplanviz/plantree"
-	"github.com/apstndb/spannerplanviz/queryplan"
 )
 
 func mapToStruct[T any](m map[string]any) (T, error) {
@@ -116,6 +111,9 @@ func planHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 		Instance string
 		Database string
 	}](request.Params.Arguments)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := spanner.NewClient(ctx, databasePath(req.Project, req.Instance, req.Database))
 	if err != nil {
@@ -128,13 +126,12 @@ func planHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 		return nil, err
 	}
 
-	plan := queryplan.New(qp.GetPlanNodes())
-	processed, err := plantree.ProcessPlan(plan)
-	if err != nil {
-		return nil, err
-	}
-
-	result, err := printResult(processed)
+	rendered, err := reference.RenderTreeTable(
+		qp.GetPlanNodes(),
+		reference.RenderModeAuto,
+		reference.FormatCurrent,
+		0,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +139,7 @@ func planHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
 			mcp.NewTextContent(prototext.Format(qp)),
-			mcp.NewTextContent(result),
+			mcp.NewTextContent(rendered),
 		},
 	}, nil
 }
@@ -230,78 +227,4 @@ func updateDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 
 func databasePath(project string, instance string, database string) string {
 	return fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, database)
-}
-
-func printResult(rows []plantree.RowWithPredicates) (string, error) {
-	var b strings.Builder
-	table := tablewriter.NewWriter(&b)
-	table.SetAutoFormatHeaders(false)
-	table.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
-	table.SetColumnAlignment([]int{tablewriter.ALIGN_RIGHT, tablewriter.ALIGN_LEFT})
-	table.SetAutoWrapText(false)
-
-	for _, row := range rows {
-		table.Append([]string{row.FormatID(), row.Text()})
-	}
-	table.SetHeader([]string{"ID", "Operator"})
-	if len(rows) > 0 {
-		table.Render()
-	}
-
-	var maxIDLength int
-	for _, row := range rows {
-		if length := len(fmt.Sprint(row.ID)); length > maxIDLength {
-			maxIDLength = length
-		}
-	}
-
-	var predicates []string
-	var parameters []string
-	for _, row := range rows {
-		var prefix string
-		for i, predicate := range row.Predicates {
-			if i == 0 {
-				prefix = fmt.Sprintf("%*d:", maxIDLength, row.ID)
-			} else {
-				prefix = strings.Repeat(" ", maxIDLength+1)
-			}
-			predicates = append(predicates, fmt.Sprintf("%s %s", prefix, predicate))
-		}
-
-		i := 0
-		for _, t := range lox.EntriesSortedByKey(row.ChildLinks) {
-			typ, childLinks := t.Key, t.Value
-			if typ == "" {
-				continue
-			}
-
-			if i == 0 {
-				prefix = fmt.Sprintf("%*d:", maxIDLength, row.ID)
-			} else {
-				prefix = strings.Repeat(" ", maxIDLength+1)
-			}
-
-			join := strings.Join(lo.Map(childLinks, func(item *queryplan.ResolvedChildLink, index int) string {
-				if varName := item.ChildLink.GetVariable(); varName != "" {
-					return fmt.Sprintf("$%s=%s", item.ChildLink.GetVariable(), item.Child.GetShortRepresentation().GetDescription())
-				} else {
-					return item.Child.GetShortRepresentation().GetDescription()
-				}
-			}), ", ")
-			if join == "" {
-				continue
-			}
-			i++
-			typePartStr := lo.Ternary(typ != "", typ+": ", "")
-			parameters = append(parameters, fmt.Sprintf("%s %s%s", prefix, typePartStr, join))
-		}
-	}
-
-	if len(predicates) > 0 {
-		b.WriteString("Predicates(identified by ID):\n")
-		for _, s := range predicates {
-			b.WriteString(fmt.Sprintf(" %s\n", s))
-		}
-	}
-	return b.String(), nil
 }
