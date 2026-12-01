@@ -4,10 +4,74 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
+
+	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
+	"github.com/mark3labs/mcp-go/mcp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 const targetDatabase = "projects/project-a/instances/instance-a/databases/data-a"
+
+func TestGetDDLDescriptorOption(t *testing.T) {
+	descriptors, err := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{Name: proto.String("example.proto")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement := "CREATE TABLE Example (ID INT64) PRIMARY KEY (ID)"
+	for _, tc := range []struct {
+		name          string
+		arguments     map[string]any
+		descriptors   []byte
+		wantContents  int
+		wantDecodeErr bool
+	}{
+		{"omitted option", nil, []byte{0xff}, 1, false},
+		{"option false", map[string]any{"include_proto_descriptors": false}, []byte{0xff}, 1, false},
+		{"option true", map[string]any{"include_proto_descriptors": true}, descriptors, 2, false},
+		{"legacy option", map[string]any{"includeProtoDescriptors": true}, descriptors, 2, false},
+		{"canonical option takes precedence", map[string]any{"include_proto_descriptors": false, "includeProtoDescriptors": true}, []byte{0xff}, 1, false},
+		{"invalid descriptors", map[string]any{"include_proto_descriptors": true}, []byte{0xff}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := mapToStruct[getDDLArguments](tc.arguments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			includeDescriptors := args.includeProtoDescriptors()
+			result, err := formatDDLResult(&databasepb.GetDatabaseDdlResponse{
+				Statements:       []string{statement},
+				ProtoDescriptors: tc.descriptors,
+			}, includeDescriptors)
+			if tc.wantDecodeErr {
+				if err == nil || !strings.Contains(err.Error(), "decode proto descriptors") {
+					t.Fatalf("got %v, want descriptor decoding error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Content) != tc.wantContents {
+				t.Fatalf("got %d content items, want %d", len(result.Content), tc.wantContents)
+			}
+			response := result.Content[0].(mcp.TextContent).Text
+			if !strings.Contains(response, statement) || strings.Contains(response, "proto_descriptors") != includeDescriptors {
+				t.Errorf("unexpected DDL response %q", response)
+			}
+			if includeDescriptors {
+				descriptorText := result.Content[1].(mcp.TextContent).Text
+				if !strings.Contains(descriptorText, "example.proto") {
+					t.Errorf("decoded descriptor missing from %q", descriptorText)
+				}
+			}
+		})
+	}
+}
 
 func TestUpdateDDLToolRegistration(t *testing.T) {
 	for _, tc := range []struct {

@@ -175,13 +175,23 @@ func planHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	}, nil
 }
 
+type getDDLArguments struct {
+	Project                 string
+	Instance                string
+	Database                string
+	IncludeProtoDescriptors *bool `mapstructure:"include_proto_descriptors"`
+	LegacyProtoDescriptors  bool  `mapstructure:"IncludeProtoDescriptors"`
+}
+
+func (args getDDLArguments) includeProtoDescriptors() bool {
+	if args.IncludeProtoDescriptors != nil {
+		return *args.IncludeProtoDescriptors
+	}
+	return args.LegacyProtoDescriptors
+}
+
 func getDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	req, err := mapToStruct[struct {
-		Project                 string
-		Instance                string
-		Database                string
-		IncludeProtoDescriptors bool
-	}](request.Params.Arguments)
+	req, err := mapToStruct[getDDLArguments](request.Params.Arguments)
 	if err != nil {
 		return nil, err
 	}
@@ -199,23 +209,25 @@ func getDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 		return nil, err
 	}
 
-	var fds descriptorpb.FileDescriptorSet
-	if err := proto.Unmarshal(resp.GetProtoDescriptors(), &fds); err != nil {
-		return nil, err
+	return formatDDLResult(resp, req.includeProtoDescriptors())
+}
+
+func formatDDLResult(resp *databasepb.GetDatabaseDdlResponse, includeDescriptors bool) (*mcp.CallToolResult, error) {
+	if !includeDescriptors {
+		resp.ProtoDescriptors = nil
+		return mcp.NewToolResultText(prototext.Format(resp)), nil
 	}
 
-	var contents []mcp.Content
-
-	if req.IncludeProtoDescriptors {
-		contents = append(contents, mcp.NewTextContent(prototext.Format(resp)))
-		contents = append(contents, mcp.NewTextContent(prototext.Format(&fds)))
-	} else {
-		resp.ProtoDescriptors = nil
-		contents = append(contents, mcp.NewTextContent(prototext.Format(resp)))
+	var fds descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(resp.GetProtoDescriptors(), &fds); err != nil {
+		return nil, fmt.Errorf("decode proto descriptors: %w", err)
 	}
 
 	return &mcp.CallToolResult{
-		Content: contents,
+		Content: []mcp.Content{
+			mcp.NewTextContent(prototext.Format(resp)),
+			mcp.NewTextContent(prototext.Format(&fds)),
+		},
 	}, nil
 }
 
