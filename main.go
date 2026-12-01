@@ -179,7 +179,15 @@ type getDDLArguments struct {
 	Project                 string
 	Instance                string
 	Database                string
-	IncludeProtoDescriptors bool `mapstructure:"include_proto_descriptors"`
+	IncludeProtoDescriptors *bool `mapstructure:"include_proto_descriptors"`
+	LegacyProtoDescriptors  bool  `mapstructure:"IncludeProtoDescriptors"`
+}
+
+func (args getDDLArguments) includeProtoDescriptors() bool {
+	if args.IncludeProtoDescriptors != nil {
+		return *args.IncludeProtoDescriptors
+	}
+	return args.LegacyProtoDescriptors
 }
 
 func getDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -201,7 +209,7 @@ func getDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 		return nil, err
 	}
 
-	return formatDDLResult(resp, req.IncludeProtoDescriptors)
+	return formatDDLResult(resp, req.includeProtoDescriptors())
 }
 
 func formatDDLResult(resp *databasepb.GetDatabaseDdlResponse, includeDescriptors bool) (*mcp.CallToolResult, error) {

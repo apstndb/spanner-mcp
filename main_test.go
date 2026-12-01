@@ -33,6 +33,8 @@ func TestGetDDLDescriptorOption(t *testing.T) {
 		{"omitted option", nil, []byte{0xff}, 1, false},
 		{"option false", map[string]any{"include_proto_descriptors": false}, []byte{0xff}, 1, false},
 		{"option true", map[string]any{"include_proto_descriptors": true}, descriptors, 2, false},
+		{"legacy option", map[string]any{"includeProtoDescriptors": true}, descriptors, 2, false},
+		{"canonical option takes precedence", map[string]any{"include_proto_descriptors": false, "includeProtoDescriptors": true}, []byte{0xff}, 1, false},
 		{"invalid descriptors", map[string]any{"include_proto_descriptors": true}, []byte{0xff}, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,10 +42,11 @@ func TestGetDDLDescriptorOption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			includeDescriptors := args.includeProtoDescriptors()
 			result, err := formatDDLResult(&databasepb.GetDatabaseDdlResponse{
 				Statements:       []string{statement},
 				ProtoDescriptors: tc.descriptors,
-			}, args.IncludeProtoDescriptors)
+			}, includeDescriptors)
 			if tc.wantDecodeErr {
 				if err == nil || !strings.Contains(err.Error(), "decode proto descriptors") {
 					t.Fatalf("got %v, want descriptor decoding error", err)
@@ -57,10 +60,10 @@ func TestGetDDLDescriptorOption(t *testing.T) {
 				t.Fatalf("got %d content items, want %d", len(result.Content), tc.wantContents)
 			}
 			response := result.Content[0].(mcp.TextContent).Text
-			if !strings.Contains(response, statement) || strings.Contains(response, "proto_descriptors") != args.IncludeProtoDescriptors {
+			if !strings.Contains(response, statement) || strings.Contains(response, "proto_descriptors") != includeDescriptors {
 				t.Errorf("unexpected DDL response %q", response)
 			}
-			if args.IncludeProtoDescriptors {
+			if includeDescriptors {
 				descriptorText := result.Content[1].(mcp.TextContent).Text
 				if !strings.Contains(descriptorText, "example.proto") {
 					t.Errorf("decoded descriptor missing from %q", descriptorText)
