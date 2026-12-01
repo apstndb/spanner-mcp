@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"os"
+	"strings"
 
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
@@ -26,7 +29,32 @@ func mapToStruct[T any](m map[string]any) (T, error) {
 }
 
 func main() {
-	// Create MCP server
+	target := flag.String("update-ddl-database", "", "enable update_ddl for one projects/PROJECT/instances/INSTANCE/databases/DATABASE resource")
+	flag.Parse()
+	if *target != "" && !validDatabasePath(*target) {
+		fmt.Fprintln(os.Stderr, "invalid --update-ddl-database: expected projects/PROJECT/instances/INSTANCE/databases/DATABASE")
+		os.Exit(2)
+	}
+	if err := server.ServeStdio(newServer(*target)); err != nil {
+		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func validDatabasePath(path string) bool {
+	parts := strings.Split(path, "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[2] != "instances" || parts[4] != "databases" {
+		return false
+	}
+	for _, part := range []string{parts[1], parts[3], parts[5]} {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\?#% \t\r\n") {
+			return false
+		}
+	}
+	return true
+}
+
+func newServer(updateTarget string) *server.MCPServer {
 	s := server.NewMCPServer(
 		"Spanner MCP",
 		"0.1.0",
@@ -73,6 +101,15 @@ func main() {
 		),
 	)
 
+	s.AddTool(plan, planHandler)
+	s.AddTool(getDDL, getDDLHandler)
+	if updateTarget != "" {
+		registerUpdateDDL(s, updateTarget)
+	}
+	return s
+}
+
+func registerUpdateDDL(s *server.MCPServer, target string) {
 	updateDDL := mcp.NewTool("update_ddl",
 		mcp.WithDescription("Update DDL of the database"),
 		mcp.WithString("project",
@@ -93,15 +130,9 @@ func main() {
 		),
 	)
 
-	// Add plan handler
-	s.AddTool(plan, planHandler)
-	s.AddTool(getDDL, getDDLHandler)
-	s.AddTool(updateDDL, updateDDLHandler)
-
-	// Start the stdio server
-	if err := server.ServeStdio(s); err != nil {
-		fmt.Printf("Server error: %v\n", err)
-	}
+	s.AddTool(updateDDL, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return updateDDLHandler(ctx, req, target)
+	})
 }
 
 func planHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -188,7 +219,7 @@ func getDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	}, nil
 }
 
-func updateDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func updateDDLHandler(ctx context.Context, request mcp.CallToolRequest, target string) (*mcp.CallToolResult, error) {
 	req, err := mapToStruct[struct {
 		Project    string
 		Instance   string
@@ -198,6 +229,9 @@ func updateDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	if err != nil {
 		return nil, err
 	}
+	if databasePath(req.Project, req.Instance, req.Database) != target {
+		return mcp.NewToolResultError("update_ddl is disabled for the requested database"), nil
+	}
 
 	client, err := database.NewDatabaseAdminClient(ctx)
 	if err != nil {
@@ -206,7 +240,7 @@ func updateDDLHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	defer client.Close()
 
 	resp, err := client.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   databasePath(req.Project, req.Instance, req.Database),
+		Database:   target,
 		Statements: req.Statements,
 	})
 	if err != nil {
